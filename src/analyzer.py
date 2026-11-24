@@ -3735,6 +3735,10 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     ],
                     "max_tokens": max_tokens,
                 }
+                if response_validator is not None:
+                    # 分析链路强制要求 JSON：让 DeepSeek / OpenAI 兼容端以 JSON mode 返回，
+                    # 从源头杜绝散文与围栏外的无效 JSON。
+                    call_kwargs["response_format"] = {"type": "json_object"}
                 if requested_timeout not in (None, ""):
                     call_kwargs["timeout"] = requested_timeout
                 if extra:
@@ -5350,9 +5354,7 @@ Output the complete Decision Dashboard in JSON format."""
             raise ValueError("ambiguous_json")
         if len(fenced_matches) == 1:
             match = fenced_matches[0]
-            outside = (text[:match.start()] + text[match.end():]).strip()
-            if outside:
-                raise ValueError("ambiguous_json")
+            # 围栏外客套话直接忽略，只取围栏内 JSON。
             fence_lang = (match.group("lang") or "").strip().lower()
             if fence_lang not in {"", "json"}:
                 raise ValueError("ambiguous_json")
@@ -5365,7 +5367,13 @@ Output the complete Decision Dashboard in JSON format."""
         try:
             data = self._load_analysis_json_candidate(stripped)
         except json.JSONDecodeError as exc:
-            if self._contains_embedded_json_object(text):
+            embedded = self._find_top_level_json_objects(text)
+            if len(embedded) == 1:
+                json_str, data = embedded[0]
+                if not isinstance(data, dict):
+                    raise ValueError("ambiguous_json") from exc
+                return json_str, data
+            if len(embedded) > 1:
                 raise ValueError("ambiguous_json") from exc
             raise
         return stripped, data
@@ -5408,6 +5416,26 @@ Output the complete Decision Dashboard in JSON format."""
             if count > 1 or before or after:
                 return True
         return False
+
+    @staticmethod
+    def _find_top_level_json_objects(text: str) -> List[Tuple[str, Dict[str, Any]]]:
+        """Find top-level JSON objects embedded in prose, skipping nested ones."""
+        decoder = json.JSONDecoder()
+        found: List[Tuple[str, Dict[str, Any]]] = []
+        index = 0
+        while index < len(text):
+            if text[index] != "{":
+                index += 1
+                continue
+            try:
+                obj, end = decoder.raw_decode(text[index:])
+            except json.JSONDecodeError:
+                index += 1
+                continue
+            if isinstance(obj, dict):
+                found.append((text[index:index + end], obj))
+            index += max(end, 1)
+        return found
 
     def _validate_analysis_minimal_contract(self, data: Dict[str, Any]) -> None:
         try:
