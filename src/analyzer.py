@@ -3844,32 +3844,51 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                         response_validator(_stream_text)
                     return _stream_text, actual_model, _stream_usage
 
-                response = call_litellm_with_param_recovery(
-                    lambda kwargs: self._dispatch_litellm_completion(
-                        model,
-                        kwargs,
-                        config=config,
-                        use_channel_router=use_channel_router,
-                        router_model_names=router_model_names,
-                    ),
-                    model=model,
-                    call_kwargs=call_kwargs,
-                    model_list=recovery_model_list,
-                    logger=logger,
-                )
+                # 空响应重试（2026-11-26 600895 缺股根因）：模型/网关偶发返回空内容时，
+                # 原逻辑在流式与非流式都为空后直接失败，且当时只配了 1 个模型、无备用，
+                # 股票即被标记失败丢弃。同一模型上对空响应重试 2 次（共 3 次非流式尝试），
+                # 间隔 2s/4s；仍为空才交给外层换下一个模型。非空响应的失败（如 JSON 校验）
+                # 不走这里，沿用 analyze() 层的补全重试与文字兜底。
+                empty_response_retries = 2
+                content: Optional[str] = None
+                response = None
+                for empty_attempt in range(empty_response_retries + 1):
+                    response = call_litellm_with_param_recovery(
+                        lambda kwargs: self._dispatch_litellm_completion(
+                            model,
+                            kwargs,
+                            config=config,
+                            use_channel_router=use_channel_router,
+                            router_model_names=router_model_names,
+                        ),
+                        model=model,
+                        call_kwargs=call_kwargs,
+                        model_list=recovery_model_list,
+                        logger=logger,
+                    )
 
-                response_model, response_provider = self._resolve_response_model_provider(
-                    response,
-                    fallback_provider=usage_provider,
-                    configured_model=model,
-                    model_list=recovery_model_list,
-                )
-                actual_model = response_model or model
-                if response_model:
-                    last_model = actual_model
-                if response_provider:
-                    last_provider = response_provider
-                content = self._extract_completion_text(response)
+                    response_model, response_provider = self._resolve_response_model_provider(
+                        response,
+                        fallback_provider=usage_provider,
+                        configured_model=model,
+                        model_list=recovery_model_list,
+                    )
+                    actual_model = response_model or model
+                    if response_model:
+                        last_model = actual_model
+                    if response_provider:
+                        last_provider = response_provider
+                    content = self._extract_completion_text(response)
+                    if content:
+                        break
+                    if empty_attempt < empty_response_retries:
+                        logger.warning(
+                            "[LiteLLM] %s returned empty response, retrying non-stream (attempt %d/%d)",
+                            model,
+                            empty_attempt + 1,
+                            empty_response_retries,
+                        )
+                        time.sleep(2 * (empty_attempt + 1))
                 if content:
                     usage_messages = None if audit_context is not None else call_kwargs["messages"]
                     usage = self._normalize_usage(
